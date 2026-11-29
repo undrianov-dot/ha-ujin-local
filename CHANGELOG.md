@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.3
+
+- Serialize commands per device instead of rejecting rapid follow-up calls.
+  Freeze queued values, skip cancelled waiters and keep different devices
+  independent. Do not retry physical commands automatically.
+- Preserve native setpoint priority when validating command telemetry. Cached
+  values and heartbeats cannot confirm commands, and explicit contradictions
+  cannot be overridden by a matching ACK identifier.
+- Use distinct session command IDs and reject known late command echoes.
+- Compare boolean/0/1 encodings only for known binary control fields; reject
+  non-finite numeric confirmations. Clean up pending state on payload-build errors.
+- Add 18 synthetic command regressions, including cancellation, queue shutdown,
+  real timeouts and old/contradictory responses. No equipment actuation tested.
+
 ## 0.4.2
 
 - Add the native Potato thermostat relay-inversion configuration switch, only

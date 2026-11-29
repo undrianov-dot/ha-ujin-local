@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import logging
+import math
 import socket
 import time
 from typing import Any
@@ -46,6 +48,10 @@ def _normalize_signal_name(key: str) -> str:
 _TARGET_TEMPERATURE_SIGNAL_NAMES = frozenset(
     _normalize_signal_name(key) for key in TARGET_TEMPERATURE_KEYS
 )
+_BINARY_COMMAND_SIGNALS = frozenset(
+    _normalize_signal_name(key)
+    for key in (*RELAY_KEYS, *VALVE_KEYS, "kid-bl", THERMOSTAT_RELAY_INVERSION_KEY)
+)
 _CRITICAL_SIGNALS = frozenset(
     (*TARGET_TEMPERATURE_KEYS, *HEAT_RELAY_KEYS, *LEAK_KEYS, *VALVE_KEYS,
      *RELAY_KEYS, *RELAY_INPUT_KEYS, "kid-bl", "br-lcd",
@@ -56,12 +62,29 @@ _PERSISTED_SIGNALS = CURATED_SENSOR_KEYS | _CRITICAL_SIGNALS | frozenset(
 )
 
 
-def _values_match(expected: Any, actual: Any) -> bool:
+def _values_match(expected: Any, actual: Any, *, binary: bool = False) -> bool:
     """Compare protocol values without treating booleans as numeric values."""
+    if binary:
+        def state(value: Any) -> int | None:
+            if isinstance(value, (bool, int, float)) and value in (0, 1):
+                return int(value)
+            if isinstance(value, str):
+                value = value.strip().lower()
+                if value in ("0", "false", "off", "closed"):
+                    return 0
+                if value in ("1", "true", "on", "open"):
+                    return 1
+            return None
+        expected_state = state(expected)
+        return expected_state is not None and expected_state == state(actual)
     if isinstance(expected, bool) or isinstance(actual, bool):
         return expected is actual
     try:
-        return float(expected) == float(actual)
+        expected_number, actual_number = float(expected), float(actual)
+        return (
+            math.isfinite(expected_number) and math.isfinite(actual_number)
+            and expected_number == actual_number
+        )
     except (TypeError, ValueError, OverflowError):
         return expected == actual
 
@@ -99,42 +122,47 @@ def _command_state_confirmed(
     signals: dict[str, Any],
     changes: dict[str, Any],
     previous_signals: dict[str, Any],
-) -> bool:
-    """Return whether telemetry confirms a real state transition or unchanged target."""
+) -> bool | None:
+    """Check this packet only: True=matches, False=contradicts, None=missing.
+
+    Prefer the actual command field. A legacy target alias is eligible only
+    when it was the known field before dispatch and the command field was not.
+    Never let a measured/secondary alias override an explicit native setpoint.
+    This cannot prove the age of a datagram without device sequence evidence.
+    """
     if not changes:
-        return False
-    normalized_signals = {
-        UjinDevice._normalize_signal_name(key): value
-        for key, value in signals.items()
-        if isinstance(key, str)
-    }
+        return None
+    normalized_signals: dict[str, list[Any]] = {}
+    for key, value in signals.items():
+        if isinstance(key, str):
+            normalized_signals.setdefault(_normalize_signal_name(key), []).append(value)
     normalized_previous = {
-        UjinDevice._normalize_signal_name(key): value
-        for key, value in previous_signals.items()
-        if isinstance(key, str)
+        _normalize_signal_name(key) for key in previous_signals if isinstance(key, str)
     }
+    missing = False
     for key, expected in changes.items():
-        normalized_key = UjinDevice._normalize_signal_name(key)
-        equivalent_keys = (
-            _TARGET_TEMPERATURE_SIGNAL_NAMES
-            if normalized_key in _TARGET_TEMPERATURE_SIGNAL_NAMES
-            else {normalized_key}
-        )
-        actual_values = [
-            value
-            for name, value in normalized_signals.items()
-            if name in equivalent_keys
-        ]
-        if not any(_values_match(expected, actual) for actual in actual_values):
-            return False
-        previous_values = [
-            value
-            for name, value in normalized_previous.items()
-            if name in equivalent_keys
-        ]
-        if any(_values_match(expected, before) for before in previous_values):
+        normalized_key = _normalize_signal_name(key)
+        actual_values = normalized_signals.get(normalized_key)
+        if (
+            actual_values is None
+            and normalized_key in _TARGET_TEMPERATURE_SIGNAL_NAMES
+            and normalized_key not in normalized_previous
+        ):
+            legacy_key = next(
+                (_normalize_signal_name(alias) for alias in TARGET_TEMPERATURE_KEYS
+                 if _normalize_signal_name(alias) in normalized_previous),
+                None,
+            )
+            actual_values = normalized_signals.get(legacy_key)
+        if actual_values is None:
+            missing = True
             continue
-    return True
+        if not all(
+            _values_match(expected, actual, binary=normalized_key in _BINARY_COMMAND_SIGNALS)
+            for actual in actual_values
+        ):
+            return False
+    return None if missing else True
 
 
 class _UjinDatagramProtocol(asyncio.DatagramProtocol):
@@ -169,6 +197,10 @@ class UjinHub:
                 dict[str, Any],
             ]
         ] = {}
+        self._command_locks: dict[int, asyncio.Lock] = {}
+        # Session-local IDs avoid reusing the same millisecond for queued calls.
+        self._last_command_id = int(time.time_ns() // 1_000_000 % 99_999_999)
+        self._issued_command_ids: dict[int, deque[int]] = {}
         self._persisted_devices: dict[
             int, tuple[str, str, str, int, datetime]
         ] = {}
@@ -329,7 +361,17 @@ class UjinHub:
             state_confirmed = _command_state_confirmed(
                 packet.signals, pending[2], pending[3]
             )
-            if acknowledged or state_confirmed:
+            old_command_echo = (
+                not acknowledged and packet.unique_id is not None
+                and str(packet.unique_id) in {
+                    str(command_id)
+                    for command_id in self._issued_command_ids.get(packet.serial, ())
+                }
+            )
+            if not old_command_echo and (
+                (acknowledged and state_confirmed is not False)
+                or state_confirmed is True
+            ):
                 if not pending[1].done():
                     pending[1].set_result(True)
                 self._pending_commands.pop(packet.serial, None)
@@ -360,7 +402,7 @@ class UjinHub:
             raise RuntimeError("UJIN UDP listener is not running")
         if not device.token:
             raise RuntimeError(f"Token for UJIN device {serial} has not been received")
-        unique_id = int(time.time_ns() // 1_000_000 % 100_000_000)
+        unique_id = self._next_command_id()
         payload = build_management_command(serial, device.token, unique_id, changes)
         self.transport.sendto(payload, (device.ip_address, device.management_port))
         _LOGGER.debug("Sent UJIN command to %s: keys=%s", serial, list(changes))
@@ -368,16 +410,27 @@ class UjinHub:
     async def async_send_changes(
         self, serial: int, changes: dict[str, Any]
     ) -> None:
+        # Freeze values before awaiting the queue. Each device has an independent
+        # FIFO lock; a cancelled waiter never transmits its abandoned command.
+        changes = dict(changes)
+        lock = self._command_locks.setdefault(serial, asyncio.Lock())
+        async with lock:
+            await self._async_send_changes_locked(serial, changes)
+
+    def _next_command_id(self) -> int:
+        self._last_command_id = self._last_command_id % 99_999_999 + 1
+        return self._last_command_id
+
+    async def _async_send_changes_locked(
+        self, serial: int, changes: dict[str, Any]
+    ) -> None:
+        """Send once; only the lock owner may register an in-flight command."""
         device = self.devices[serial]
         if self.transport is None:
             raise HomeAssistantError("UJIN UDP listener is not running")
         if not device.token:
             raise HomeAssistantError(f"Token for UJIN device {serial} is unavailable")
-        if serial in self._pending_commands:
-            raise HomeAssistantError(
-                f"Another UJIN command for device {serial} is awaiting acknowledgement"
-            )
-        unique_id = int(time.time_ns() // 1_000_000 % 100_000_000)
+        unique_id = self._next_command_id()
         loop = asyncio.get_running_loop()
         future: asyncio.Future[bool] = loop.create_future()
         previous_signals = dict(device.signals)
@@ -387,8 +440,9 @@ class UjinHub:
             changes.copy(),
             previous_signals,
         )
-        payload = build_management_command(serial, device.token, unique_id, changes)
         try:
+            payload = build_management_command(serial, device.token, unique_id, changes)
+            self._issued_command_ids.setdefault(serial, deque(maxlen=32)).append(unique_id)
             self.transport.sendto(payload, (device.ip_address, device.management_port))
             await asyncio.wait_for(future, COMMAND_ACK_TIMEOUT.total_seconds())
         except asyncio.TimeoutError as err:
